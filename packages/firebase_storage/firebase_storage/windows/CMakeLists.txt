@@ -17,6 +17,7 @@ set(PLUGIN_NAME "firebase_storage_plugin")
 list(APPEND PLUGIN_SOURCES
   "firebase_storage_plugin.cpp"
   "firebase_storage_plugin.h"
+  "platform_thread_dispatcher.h"
   "messages.g.cpp"
   "messages.g.h"
 )

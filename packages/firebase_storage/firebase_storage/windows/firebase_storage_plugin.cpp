@@ -65,9 +65,8 @@ void FirebaseStoragePlugin::RegisterWithRegistrar(
                        nullptr);
 }
 
-FirebaseStoragePlugin::FirebaseStoragePlugin() {}
-
-FirebaseStoragePlugin::~FirebaseStoragePlugin() = default;
+FirebaseStoragePlugin::FirebaseStoragePlugin()
+    : dispatcher_(std::make_shared<PlatformThreadDispatcher>()) {}
 
 Storage* GetCPPStorageFromPigeon(const PigeonStorageFirebaseApp& pigeonApp,
                                  const std::string& bucket_path) {
@@ -78,13 +77,35 @@ Storage* GetCPPStorageFromPigeon(const PigeonStorageFirebaseApp& pigeonApp,
   return cpp_storage;
 }
 
-StorageReference GetCPPStorageReferenceFromPigeon(
+std::shared_ptr<StorageReference> GetCPPStorageReferenceFromPigeon(
     const PigeonStorageFirebaseApp& pigeonApp,
     const PigeonStorageReference& pigeonReference) {
   Storage* cpp_storage =
       GetCPPStorageFromPigeon(pigeonApp, pigeonReference.bucket());
-  return cpp_storage->GetReference(pigeonReference.full_path());
+  return std::make_shared<StorageReference>(
+      cpp_storage->GetReference(pigeonReference.full_path()));
 }
+
+namespace {
+
+template <typename T, typename Callback>
+void OnStorageCompletion(std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+                         std::shared_ptr<StorageReference> reference,
+                         const Future<T>& future, Callback callback) {
+  // Keep the exact reference alive so its active future API is not orphaned.
+  // Move ownership out of the SDK callback before its captures are destroyed
+  // under the SDK's future mutex.
+  future.OnCompletion(
+      [dispatcher = std::move(dispatcher), reference = std::move(reference),
+       callback = std::move(callback)](const Future<T>& completed) mutable {
+        dispatcher->Post([reference = std::move(reference), completed,
+                          callback = std::move(callback)]() mutable {
+          callback(completed);
+        });
+      });
+}
+
+}  // namespace
 
 flutter::BinaryMessenger*
     firebase_storage_windows::FirebaseStoragePlugin::messenger_ = nullptr;
@@ -93,6 +114,8 @@ std::map<std::string,
     event_channels_;
 std::map<std::string, std::unique_ptr<flutter::StreamHandler<>>>
     stream_handlers_;
+
+FirebaseStoragePlugin::~FirebaseStoragePlugin() { dispatcher_->Stop(); }
 
 std::string RegisterEventChannelWithUUID(
     std::string prefix, std::string uuid,
@@ -272,27 +295,28 @@ void FirebaseStoragePlugin::ReferenceDelete(
     const PigeonStorageFirebaseApp& app,
     const PigeonStorageReference& reference,
     std::function<void(std::optional<FlutterError> reply)> result) {
-  StorageReference cpp_reference =
-      GetCPPStorageReferenceFromPigeon(app, reference);
-  Future<void> future_result = cpp_reference.Delete();
+  auto cpp_reference = GetCPPStorageReferenceFromPigeon(app, reference);
+  Future<void> future_result = cpp_reference->Delete();
   ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-  future_result.OnCompletion([result](const Future<void>& void_result) {
-    if (void_result.error() == firebase::storage::kErrorNone) {
-      result(std::nullopt);
-    } else {
-      result(FirebaseStoragePlugin::ParseError(void_result));
-    }
-  });
+  OnStorageCompletion(
+      dispatcher_, std::move(cpp_reference), future_result,
+      [result](const Future<void>& void_result) {
+        if (void_result.error() == firebase::storage::kErrorNone) {
+          result(std::nullopt);
+        } else {
+          result(FirebaseStoragePlugin::ParseError(void_result));
+        }
+      });
 }
 void FirebaseStoragePlugin::ReferenceGetDownloadURL(
     const PigeonStorageFirebaseApp& app,
     const PigeonStorageReference& reference,
     std::function<void(ErrorOr<std::string> reply)> result) {
-  StorageReference cpp_reference =
-      GetCPPStorageReferenceFromPigeon(app, reference);
-  Future<std::string> future_result = cpp_reference.GetDownloadUrl();
+  auto cpp_reference = GetCPPStorageReferenceFromPigeon(app, reference);
+  Future<std::string> future_result = cpp_reference->GetDownloadUrl();
   ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-  future_result.OnCompletion(
+  OnStorageCompletion(
+      dispatcher_, std::move(cpp_reference), future_result,
       [result](const Future<std::string>& string_result) {
         if (string_result.error() == firebase::storage::kErrorNone) {
           result(*string_result.result());
@@ -445,21 +469,22 @@ void FirebaseStoragePlugin::ReferenceGetMetaData(
     const PigeonStorageFirebaseApp& app,
     const PigeonStorageReference& reference,
     std::function<void(ErrorOr<PigeonFullMetaData> reply)> result) {
-  StorageReference cpp_reference =
-      GetCPPStorageReferenceFromPigeon(app, reference);
-  Future<Metadata> future_result = cpp_reference.GetMetadata();
+  auto cpp_reference = GetCPPStorageReferenceFromPigeon(app, reference);
+  Future<Metadata> future_result = cpp_reference->GetMetadata();
   ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-  future_result.OnCompletion([result](const Future<Metadata>& metadata_result) {
-    if (metadata_result.error() == firebase::storage::kErrorNone) {
-      PigeonFullMetaData pigeon_meta = PigeonFullMetaData();
-      pigeon_meta.set_metadata(
-          ConvertMedadataToPigeon(metadata_result.result()));
+  OnStorageCompletion(
+      dispatcher_, std::move(cpp_reference), future_result,
+      [result](const Future<Metadata>& metadata_result) {
+        if (metadata_result.error() == firebase::storage::kErrorNone) {
+          PigeonFullMetaData pigeon_meta = PigeonFullMetaData();
+          pigeon_meta.set_metadata(
+              ConvertMedadataToPigeon(metadata_result.result()));
 
-      result(pigeon_meta);
-    } else {
-      result(FirebaseStoragePlugin::ParseError(metadata_result));
-    }
-  });
+          result(pigeon_meta);
+        } else {
+          result(FirebaseStoragePlugin::ParseError(metadata_result));
+        }
+      });
 }
 
 void FirebaseStoragePlugin::ReferenceList(
@@ -489,17 +514,17 @@ void FirebaseStoragePlugin::ReferenceGetData(
     const PigeonStorageReference& reference, int64_t max_size,
     std::function<void(ErrorOr<std::optional<std::vector<uint8_t>>> reply)>
         result) {
-  StorageReference cpp_reference =
-      GetCPPStorageReferenceFromPigeon(app, reference);
+  auto cpp_reference = GetCPPStorageReferenceFromPigeon(app, reference);
 
   // Use a shared pointer for automatic memory management and copyability
   auto byte_buffer = std::make_shared<std::vector<uint8_t>>(max_size);
 
   Future<size_t> future_result =
-      cpp_reference.GetBytes(byte_buffer->data(), max_size);
+      cpp_reference->GetBytes(byte_buffer->data(), max_size);
   ::Sleep(1);  // timing for c++ sdk grabbing a mutex
 
-  future_result.OnCompletion(
+  OnStorageCompletion(
+      dispatcher_, std::move(cpp_reference), future_result,
       [result, byte_buffer](const Future<size_t>& data_result) {
         if (data_result.error() != firebase::storage::kErrorNone) {
           result(FirebaseStoragePlugin::ParseError(data_result));
@@ -521,53 +546,81 @@ std::string kTaskSnapshotBytesTransferred = "bytesTransferred";
 std::string kTaskSnapshotTotalBytes = "totalBytes";
 std::string kErrorName = "error";
 
+// The handler owns the sink. Queued callbacks only borrow it on the platform
+// thread, so cancellation can release it without racing a native callback.
+void SendTaskEvent(
+    std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+    std::weak_ptr<flutter::EventSink<flutter::EncodableValue>> events,
+    flutter::EncodableValue event) {
+  dispatcher->Post([events, event = std::move(event)] {
+    if (auto sink = events.lock()) sink->Success(event);
+  });
+}
+
+// Keep listeners alive for the process, as before: SDK retry cleanup can still
+// reference them after completion. They retain the same controller passed to
+// the SDK so retries can safely use it after the engine is destroyed.
 class TaskStateListener : public Listener {
  public:
-  TaskStateListener(flutter::EventSink<flutter::EncodableValue>* events) {
-    events_ = events;
-  }
+  TaskStateListener(
+      std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+      std::weak_ptr<flutter::EventSink<flutter::EncodableValue>> events,
+      std::shared_ptr<Controller> controller, std::string app_name,
+      std::string reference_path)
+      : dispatcher_(std::move(dispatcher)),
+        events_(std::move(events)),
+        controller_(std::move(controller)),
+        app_name_(std::move(app_name)),
+        reference_path_(std::move(reference_path)) {}
   virtual void OnProgress(firebase::storage::Controller* controller) {
     flutter::EncodableMap event = flutter::EncodableMap();
     event[kTaskStateName] = static_cast<int>(PigeonStorageTaskState::running);
-    event[kTaskAppName] = controller->GetReference().storage()->app()->name();
+    event[kTaskAppName] = app_name_;
     flutter::EncodableMap snapshot = flutter::EncodableMap();
-    snapshot[kTaskSnapshotPath] = controller->GetReference().full_path();
+    snapshot[kTaskSnapshotPath] = reference_path_;
     snapshot[kTaskSnapshotTotalBytes] = controller->total_byte_count();
     snapshot[kTaskSnapshotBytesTransferred] = controller->bytes_transferred();
     event[kTaskSnapshotName] = snapshot;
 
-    events_->Success(event);
+    SendTaskEvent(dispatcher_, events_, std::move(event));
   }
 
   virtual void OnPaused(firebase::storage::Controller* controller) {
     flutter::EncodableMap event = flutter::EncodableMap();
     event[kTaskStateName] = static_cast<int>(PigeonStorageTaskState::paused);
-    event[kTaskAppName] = controller->GetReference().storage()->app()->name();
+    event[kTaskAppName] = app_name_;
     flutter::EncodableMap snapshot = flutter::EncodableMap();
-    snapshot[kTaskSnapshotPath] = controller->GetReference().full_path();
+    snapshot[kTaskSnapshotPath] = reference_path_;
     snapshot[kTaskSnapshotTotalBytes] = controller->total_byte_count();
     snapshot[kTaskSnapshotBytesTransferred] = controller->bytes_transferred();
     event[kTaskSnapshotName] = snapshot;
 
-    events_->Success(event);
+    SendTaskEvent(dispatcher_, events_, std::move(event));
   }
 
-  flutter::EventSink<flutter::EncodableValue>* events_;
+  std::shared_ptr<PlatformThreadDispatcher> dispatcher_;
+  std::weak_ptr<flutter::EventSink<flutter::EncodableValue>> events_;
+  std::shared_ptr<Controller> controller_;
+  std::string app_name_;
+  std::string reference_path_;
 };
 
 class PutDataStreamHandler
     : public flutter::StreamHandler<flutter::EncodableValue> {
  public:
-  PutDataStreamHandler(Storage* storage, std::string reference_path,
+  PutDataStreamHandler(std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+                       Storage* storage, std::string reference_path,
                        const void* data, size_t buffer_size,
-                       Controller* controller,
+                       std::shared_ptr<Controller> controller,
                        const PigeonSettableMetadata& pigeon_meta_data)
       : meta_data_(pigeon_meta_data) {
+    dispatcher_ = std::move(dispatcher);
     storage_ = storage;
     reference_path_ = reference_path;
     auto data_bytes_ptr = static_cast<const uint8_t*>(data);
-    data_.assign(data_bytes_ptr, data_bytes_ptr + buffer_size);
-    controller_ = controller;
+    data_ = std::make_shared<std::vector<uint8_t>>(
+        data_bytes_ptr, data_bytes_ptr + buffer_size);
+    controller_ = std::move(controller);
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
@@ -577,75 +630,90 @@ class PutDataStreamHandler
       override {
     events_ = std::move(events);
 
-    TaskStateListener* putStringListener = new TaskStateListener(events_.get());
-    StorageReference reference = storage_->GetReference(reference_path_);
+    auto reference = std::make_shared<StorageReference>(
+        storage_->GetReference(reference_path_));
+    auto* listener =
+        new TaskStateListener(dispatcher_, events_, controller_,
+                              storage_->app()->name(), reference->full_path());
 
     Metadata* storage_metadata =
         FirebaseStoragePlugin::CreateStorageMetadataFromPigeon(&meta_data_);
     Future<Metadata> future_result;
     if (storage_metadata) {
       future_result =
-          reference.PutBytes(data_.data(), data_.size(), *storage_metadata,
-                             putStringListener, controller_);
+          reference->PutBytes(data_->data(), data_->size(), *storage_metadata,
+                              listener, controller_.get());
     } else {
-      future_result = reference.PutBytes(data_.data(), data_.size(),
-                                         putStringListener, controller_);
+      future_result = reference->PutBytes(data_->data(), data_->size(),
+                                          listener, controller_.get());
     }
 
     ::Sleep(1);  // timing for c++ sdk grabbing a mutex
 
-    future_result.OnCompletion([this](const Future<Metadata>& data_result) {
-      if (data_result.error() == firebase::storage::kErrorNone) {
-        flutter::EncodableMap event = flutter::EncodableMap();
-        event[kTaskStateName] =
-            static_cast<int>(PigeonStorageTaskState::success);
-        event[kTaskAppName] = std::string(storage_->app()->name());
-        flutter::EncodableMap snapshot = flutter::EncodableMap();
-        snapshot[kTaskSnapshotPath] = data_result.result()->path();
-        snapshot[kTaskSnapshotTotalBytes] = data_result.result()->size_bytes();
-        snapshot[kTaskSnapshotBytesTransferred] =
-            data_result.result()->size_bytes();
-        snapshot[kMetadataName] = ConvertMedadataToPigeon(data_result.result());
-        event[kTaskSnapshotName] = snapshot;
+    // Keep the bytes alive until the SDK finishes, even after cancellation.
+    OnStorageCompletion(
+        dispatcher_, std::move(reference), future_result,
+        [events = std::weak_ptr<flutter::EventSink<flutter::EncodableValue>>(
+             events_),
+         app_name = std::string(storage_->app()->name()),
+         data = data_](const Future<Metadata>& data_result) {
+          if (data_result.error() == firebase::storage::kErrorNone) {
+            flutter::EncodableMap event = flutter::EncodableMap();
+            event[kTaskStateName] =
+                static_cast<int>(PigeonStorageTaskState::success);
+            event[kTaskAppName] = app_name;
+            flutter::EncodableMap snapshot = flutter::EncodableMap();
+            snapshot[kTaskSnapshotPath] = data_result.result()->path();
+            snapshot[kTaskSnapshotTotalBytes] =
+                data_result.result()->size_bytes();
+            snapshot[kTaskSnapshotBytesTransferred] =
+                data_result.result()->size_bytes();
+            snapshot[kMetadataName] =
+                ConvertMedadataToPigeon(data_result.result());
+            event[kTaskSnapshotName] = snapshot;
 
-        events_->Success(event);
-      } else {
-        flutter::EncodableMap map = FirebaseStoragePlugin::ErrorStreamEvent(
-            data_result, storage_->app()->name());
+            if (auto sink = events.lock()) sink->Success(event);
+          } else {
+            flutter::EncodableMap map =
+                FirebaseStoragePlugin::ErrorStreamEvent(data_result, app_name);
 
-        events_->Success(map);
-      }
-    });
+            if (auto sink = events.lock()) sink->Success(map);
+          }
+        });
     return nullptr;
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnCancelInternal(const flutter::EncodableValue* arguments) override {
+    events_.reset();
     return nullptr;
   }
 
  public:
   Storage* storage_;
   std::string reference_path_;
-  std::vector<uint8_t> data_;
+  std::shared_ptr<std::vector<uint8_t>> data_;
   PigeonSettableMetadata meta_data_;
-  Controller* controller_;
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events_ =
-      nullptr;
+  std::shared_ptr<Controller> controller_;
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> events_;
+  std::shared_ptr<PlatformThreadDispatcher> dispatcher_;
 };
 
 class PutFileStreamHandler
     : public flutter::StreamHandler<flutter::EncodableValue> {
  public:
-  PutFileStreamHandler(Storage* storage, std::string reference_path,
-                       std::string file_path, Controller* controller,
+  PutFileStreamHandler(std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+                       Storage* storage, std::string reference_path,
+                       std::string file_path,
+                       std::shared_ptr<Controller> controller,
                        const PigeonSettableMetadata* pigeon_meta_data)
       : meta_data_(
             std::make_unique<PigeonSettableMetadata>(*pigeon_meta_data)) {
+    dispatcher_ = std::move(dispatcher);
     storage_ = storage;
     reference_path_ = reference_path;
     file_path_ = file_path;
-    controller_ = controller;
+    controller_ = std::move(controller);
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
@@ -655,8 +723,11 @@ class PutFileStreamHandler
       override {
     events_ = std::move(events);
 
-    TaskStateListener* putFileListener = new TaskStateListener(events_.get());
-    StorageReference reference = storage_->GetReference(reference_path_);
+    auto reference = std::make_shared<StorageReference>(
+        storage_->GetReference(reference_path_));
+    auto* listener =
+        new TaskStateListener(dispatcher_, events_, controller_,
+                              storage_->app()->name(), reference->full_path());
 
     Metadata* storage_metadata =
         FirebaseStoragePlugin::CreateStorageMetadataFromPigeon(
@@ -664,41 +735,49 @@ class PutFileStreamHandler
     Future<Metadata> future_result;
 
     if (storage_metadata) {
-      future_result = reference.PutFile(file_path_.c_str(), *storage_metadata,
-                                        putFileListener, controller_);
+      future_result = reference->PutFile(file_path_.c_str(), *storage_metadata,
+                                         listener, controller_.get());
     } else {
       future_result =
-          reference.PutFile(file_path_.c_str(), putFileListener, controller_);
+          reference->PutFile(file_path_.c_str(), listener, controller_.get());
     }
 
     ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-    future_result.OnCompletion([this](const Future<Metadata>& data_result) {
-      if (data_result.error() == firebase::storage::kErrorNone) {
-        flutter::EncodableMap event = flutter::EncodableMap();
-        event[kTaskStateName] =
-            static_cast<int>(PigeonStorageTaskState::success);
-        event[kTaskAppName] = std::string(storage_->app()->name());
-        flutter::EncodableMap snapshot = flutter::EncodableMap();
-        snapshot[kTaskSnapshotPath] = data_result.result()->path();
-        snapshot[kTaskSnapshotTotalBytes] = data_result.result()->size_bytes();
-        snapshot[kTaskSnapshotBytesTransferred] =
-            data_result.result()->size_bytes();
-        snapshot[kMetadataName] = ConvertMedadataToPigeon(data_result.result());
-        event[kTaskSnapshotName] = snapshot;
+    OnStorageCompletion(
+        dispatcher_, std::move(reference), future_result,
+        [events = std::weak_ptr<flutter::EventSink<flutter::EncodableValue>>(
+             events_),
+         app_name = std::string(storage_->app()->name())](
+            const Future<Metadata>& data_result) {
+          if (data_result.error() == firebase::storage::kErrorNone) {
+            flutter::EncodableMap event = flutter::EncodableMap();
+            event[kTaskStateName] =
+                static_cast<int>(PigeonStorageTaskState::success);
+            event[kTaskAppName] = app_name;
+            flutter::EncodableMap snapshot = flutter::EncodableMap();
+            snapshot[kTaskSnapshotPath] = data_result.result()->path();
+            snapshot[kTaskSnapshotTotalBytes] =
+                data_result.result()->size_bytes();
+            snapshot[kTaskSnapshotBytesTransferred] =
+                data_result.result()->size_bytes();
+            snapshot[kMetadataName] =
+                ConvertMedadataToPigeon(data_result.result());
+            event[kTaskSnapshotName] = snapshot;
 
-        events_->Success(event);
-      } else {
-        flutter::EncodableMap map = FirebaseStoragePlugin::ErrorStreamEvent(
-            data_result, storage_->app()->name());
+            if (auto sink = events.lock()) sink->Success(event);
+          } else {
+            flutter::EncodableMap map =
+                FirebaseStoragePlugin::ErrorStreamEvent(data_result, app_name);
 
-        events_->Success(map);
-      }
-    });
+            if (auto sink = events.lock()) sink->Success(map);
+          }
+        });
     return nullptr;
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnCancelInternal(const flutter::EncodableValue* arguments) override {
+    events_.reset();
     return nullptr;
   }
 
@@ -706,21 +785,24 @@ class PutFileStreamHandler
   Storage* storage_;
   std::string reference_path_;
   std::string file_path_;
-  Controller* controller_;
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events_ =
-      nullptr;
+  std::shared_ptr<Controller> controller_;
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> events_;
+  std::shared_ptr<PlatformThreadDispatcher> dispatcher_;
   std::unique_ptr<PigeonSettableMetadata> meta_data_;
 };
 
 class GetFileStreamHandler
     : public flutter::StreamHandler<flutter::EncodableValue> {
  public:
-  GetFileStreamHandler(Storage* storage, std::string reference_path,
-                       std::string file_path, Controller* controller) {
+  GetFileStreamHandler(std::shared_ptr<PlatformThreadDispatcher> dispatcher,
+                       Storage* storage, std::string reference_path,
+                       std::string file_path,
+                       std::shared_ptr<Controller> controller) {
+    dispatcher_ = std::move(dispatcher);
     storage_ = storage;
     reference_path_ = reference_path;
     file_path_ = file_path;
-    controller_ = controller;
+    controller_ = std::move(controller);
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
@@ -731,35 +813,43 @@ class GetFileStreamHandler
     events_ = std::move(events);
     std::unique_lock<std::mutex> lock(mtx_);
 
-    TaskStateListener* getFileListener = new TaskStateListener(events_.get());
-    StorageReference reference = storage_->GetReference(reference_path_);
+    auto reference = std::make_shared<StorageReference>(
+        storage_->GetReference(reference_path_));
+    auto* listener =
+        new TaskStateListener(dispatcher_, events_, controller_,
+                              storage_->app()->name(), reference->full_path());
     Future<size_t> future_result =
-        reference.GetFile(file_path_.c_str(), getFileListener, controller_);
+        reference->GetFile(file_path_.c_str(), listener, controller_.get());
 
     ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-    future_result.OnCompletion([this](const Future<size_t>& data_result) {
-      if (data_result.error() == firebase::storage::kErrorNone) {
-        flutter::EncodableMap event = flutter::EncodableMap();
-        event[kTaskStateName] =
-            static_cast<int>(PigeonStorageTaskState::success);
-        event[kTaskAppName] = std::string(storage_->app()->name());
-        flutter::EncodableMap snapshot = flutter::EncodableMap();
-        size_t data_size = *data_result.result();
-        snapshot[kTaskSnapshotTotalBytes] =
-            flutter::EncodableValue(static_cast<int64_t>(data_size));
-        snapshot[kTaskSnapshotBytesTransferred] =
-            flutter::EncodableValue(static_cast<int64_t>(data_size));
-        snapshot[kTaskSnapshotPath] = EncodableValue(reference_path_);
-        event[kTaskSnapshotName] = snapshot;
+    OnStorageCompletion(
+        dispatcher_, std::move(reference), future_result,
+        [events = std::weak_ptr<flutter::EventSink<flutter::EncodableValue>>(
+             events_),
+         app_name = std::string(storage_->app()->name()),
+         path = reference_path_](const Future<size_t>& data_result) {
+          if (data_result.error() == firebase::storage::kErrorNone) {
+            flutter::EncodableMap event = flutter::EncodableMap();
+            event[kTaskStateName] =
+                static_cast<int>(PigeonStorageTaskState::success);
+            event[kTaskAppName] = app_name;
+            flutter::EncodableMap snapshot = flutter::EncodableMap();
+            size_t data_size = *data_result.result();
+            snapshot[kTaskSnapshotTotalBytes] =
+                flutter::EncodableValue(static_cast<int64_t>(data_size));
+            snapshot[kTaskSnapshotBytesTransferred] =
+                flutter::EncodableValue(static_cast<int64_t>(data_size));
+            snapshot[kTaskSnapshotPath] = EncodableValue(path);
+            event[kTaskSnapshotName] = snapshot;
 
-        events_->Success(event);
-      } else {
-        flutter::EncodableMap map = FirebaseStoragePlugin::ErrorStreamEvent(
-            data_result, storage_->app()->name());
+            if (auto sink = events.lock()) sink->Success(event);
+          } else {
+            flutter::EncodableMap map =
+                FirebaseStoragePlugin::ErrorStreamEvent(data_result, app_name);
 
-        events_->Success(map);
-      }
-    });
+            if (auto sink = events.lock()) sink->Success(map);
+          }
+        });
     return nullptr;
   }
 
@@ -767,6 +857,7 @@ class GetFileStreamHandler
   OnCancelInternal(const flutter::EncodableValue* arguments) override {
     std::unique_lock<std::mutex> lock(mtx_);
 
+    events_.reset();
     return nullptr;
   }
 
@@ -774,10 +865,10 @@ class GetFileStreamHandler
   Storage* storage_;
   std::string reference_path_;
   std::string file_path_;
-  Controller* controller_;
+  std::shared_ptr<Controller> controller_;
   std::mutex mtx_;
-  std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events_ =
-      nullptr;
+  std::shared_ptr<flutter::EventSink<flutter::EncodableValue>> events_;
+  std::shared_ptr<PlatformThreadDispatcher> dispatcher_;
 };
 
 void FirebaseStoragePlugin::ReferencePutData(
@@ -788,11 +879,11 @@ void FirebaseStoragePlugin::ReferencePutData(
     std::function<void(ErrorOr<std::string> reply)> result) {
   Storage* cpp_storage =
       GetCPPStorageFromPigeon(pigeon_app, pigeon_reference.bucket());
-  controllers_[handle] = std::make_unique<Controller>();
+  controllers_[handle] = std::make_shared<Controller>();
 
   auto handler = std::make_unique<PutDataStreamHandler>(
-      cpp_storage, pigeon_reference.full_path(), data.data(), data.size(),
-      controllers_[handle].get(), pigeon_meta_data);
+      dispatcher_, cpp_storage, pigeon_reference.full_path(), data.data(),
+      data.size(), controllers_[handle], pigeon_meta_data);
 
   std::string channelName = RegisterEventChannel(
       kStorageMethodChannelName + "/" + kStorageTaskEventName,
@@ -808,14 +899,15 @@ void FirebaseStoragePlugin::ReferencePutString(
     int64_t handle, std::function<void(ErrorOr<std::string> reply)> result) {
   Storage* cpp_storage =
       GetCPPStorageFromPigeon(pigeon_app, pigeon_reference.bucket());
-  controllers_[handle] = std::make_unique<Controller>();
+  controllers_[handle] = std::make_shared<Controller>();
 
   std::vector<uint8_t> decoded_data =
       FirebaseStoragePlugin::StringToByteData(data, format);
 
   auto handler = std::make_unique<PutDataStreamHandler>(
-      cpp_storage, pigeon_reference.full_path(), decoded_data.data(),
-      decoded_data.size(), controllers_[handle].get(), settable_meta_data);
+      dispatcher_, cpp_storage, pigeon_reference.full_path(),
+      decoded_data.data(), decoded_data.size(), controllers_[handle],
+      settable_meta_data);
 
   std::string channelName = RegisterEventChannel(
       kStorageMethodChannelName + "/" + kStorageTaskEventName,
@@ -832,11 +924,11 @@ void FirebaseStoragePlugin::ReferencePutFile(
     std::function<void(ErrorOr<std::string> reply)> result) {
   Storage* cpp_storage =
       GetCPPStorageFromPigeon(pigeon_app, pigeon_reference.bucket());
-  controllers_[handle] = std::make_unique<Controller>();
+  controllers_[handle] = std::make_shared<Controller>();
 
   auto handler = std::make_unique<PutFileStreamHandler>(
-      cpp_storage, pigeon_reference.full_path(), std::move(file_path),
-      controllers_[handle].get(), settable_meta_data);
+      dispatcher_, cpp_storage, pigeon_reference.full_path(),
+      std::move(file_path), controllers_[handle], settable_meta_data);
 
   std::string channelName = RegisterEventChannel(
       kStorageMethodChannelName + "/" + kStorageTaskEventName,
@@ -852,11 +944,11 @@ void FirebaseStoragePlugin::ReferenceDownloadFile(
     std::function<void(ErrorOr<std::string> reply)> result) {
   Storage* cpp_storage =
       GetCPPStorageFromPigeon(pigeon_app, pigeon_reference.bucket());
-  controllers_[handle] = std::make_unique<Controller>();
+  controllers_[handle] = std::make_shared<Controller>();
 
   auto handler = std::make_unique<GetFileStreamHandler>(
-      cpp_storage, pigeon_reference.full_path(), std::move(file_path),
-      controllers_[handle].get());
+      dispatcher_, cpp_storage, pigeon_reference.full_path(),
+      std::move(file_path), controllers_[handle]);
 
   std::string channelName = RegisterEventChannel(
       kStorageMethodChannelName + "/" + kStorageTaskEventName,
@@ -870,24 +962,25 @@ void FirebaseStoragePlugin::ReferenceUpdateMetadata(
     const PigeonStorageReference& reference,
     const PigeonSettableMetadata& metadata,
     std::function<void(ErrorOr<PigeonFullMetaData> reply)> result) {
-  StorageReference cpp_reference =
-      GetCPPStorageReferenceFromPigeon(app, reference);
+  auto cpp_reference = GetCPPStorageReferenceFromPigeon(app, reference);
   Metadata* cpp_meta =
       FirebaseStoragePlugin::CreateStorageMetadataFromPigeon(&metadata);
 
-  Future<Metadata> future_result = cpp_reference.UpdateMetadata(*cpp_meta);
+  Future<Metadata> future_result = cpp_reference->UpdateMetadata(*cpp_meta);
   ::Sleep(1);  // timing for c++ sdk grabbing a mutex
-  future_result.OnCompletion([result](const Future<Metadata>& data_result) {
-    if (data_result.error() == firebase::storage::kErrorNone) {
-      const Metadata* result_meta = data_result.result();
-      PigeonFullMetaData pigeonData;
-      pigeonData.set_metadata(ConvertMedadataToPigeon(result_meta));
+  OnStorageCompletion(
+      dispatcher_, std::move(cpp_reference), future_result,
+      [result](const Future<Metadata>& data_result) {
+        if (data_result.error() == firebase::storage::kErrorNone) {
+          const Metadata* result_meta = data_result.result();
+          PigeonFullMetaData pigeonData;
+          pigeonData.set_metadata(ConvertMedadataToPigeon(result_meta));
 
-      result(pigeonData);
-    } else {
-      result(FirebaseStoragePlugin::ParseError(data_result));
-    }
-  });
+          result(pigeonData);
+        } else {
+          result(FirebaseStoragePlugin::ParseError(data_result));
+        }
+      });
 }
 
 void FirebaseStoragePlugin::TaskPause(

@@ -17,6 +17,7 @@
 #include "firebase/storage/controller.h"
 #include "firebase/storage/metadata.h"
 #include "messages.g.h"
+#include "platform_thread_dispatcher.h"
 
 using firebase::storage::Error;
 
@@ -143,8 +144,9 @@ class FirebaseStoragePlugin : public flutter::Plugin,
       stream_handlers_;
 
  private:
+  std::shared_ptr<PlatformThreadDispatcher> dispatcher_;
   bool storageInitialized = false;
-  std::map<uint64_t, std::unique_ptr<::firebase::storage::Controller>>
+  std::map<uint64_t, std::shared_ptr<::firebase::storage::Controller>>
       controllers_;
 };
 
