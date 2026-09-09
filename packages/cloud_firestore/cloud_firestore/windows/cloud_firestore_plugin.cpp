@@ -180,7 +180,10 @@ std::string RegisterEventChannel(
 
 CloudFirestorePlugin::CloudFirestorePlugin() {}
 
-CloudFirestorePlugin::~CloudFirestorePlugin() {}
+CloudFirestorePlugin::~CloudFirestorePlugin() {
+  // Stop Firestore workers before Firebase's shared state is destroyed at exit.
+  firestoreInstances_.clear();
+}
 
 Firestore* GetFirestoreFromPigeon(const FirestorePigeonFirebaseApp& pigeonApp) {
   std::string cacheKey =
