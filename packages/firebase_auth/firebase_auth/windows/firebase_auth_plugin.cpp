@@ -44,6 +44,7 @@ namespace firebase_auth_windows {
 
 static std::string kLibraryName = "flutter-fire-auth";
 flutter::BinaryMessenger* FirebaseAuthPlugin::binaryMessenger = nullptr;
+std::set<std::string> FirebaseAuthPlugin::listener_channels_;
 
 // static
 void FirebaseAuthPlugin::RegisterWithRegistrar(
@@ -66,7 +67,16 @@ FirebaseAuthPlugin::FirebaseAuthPlugin() {
   firebase::SetLogLevel(firebase::kLogLevelVerbose);
 }
 
-FirebaseAuthPlugin::~FirebaseAuthPlugin() = default;
+FirebaseAuthPlugin::~FirebaseAuthPlugin() { Shutdown(); }
+
+void FirebaseAuthPlugin::Shutdown() {
+  // Removing the channel destroys its stream handler, which unregisters and
+  // waits for any in-flight Firebase listener callback before releasing it.
+  for (const auto& name : listener_channels_) {
+    binaryMessenger->SetMessageHandler(name, nullptr);
+  }
+  listener_channels_.clear();
+}
 
 Auth* GetAuthFromPigeon(const AuthPigeonFirebaseApp& pigeonApp) {
   App* app = App::GetInstance(pigeonApp.app_name().c_str());
@@ -351,27 +361,30 @@ class IdTokenStreamHandler
     auth_ = auth;
   }
 
+  ~IdTokenStreamHandler() override { OnCancelInternal(nullptr); }
+
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnListenInternal(
       const flutter::EncodableValue* arguments,
       std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events)
       override {
-    listener_ = new FlutterIdTokenListener();
+    listener_ = std::make_unique<FlutterIdTokenListener>();
     listener_->SetEventSink(std::move(events));
-    auth_->AddIdTokenListener(listener_);
+    auth_->AddIdTokenListener(listener_.get());
     return nullptr;
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnCancelInternal(const flutter::EncodableValue* arguments) override {
-    auth_->RemoveIdTokenListener(listener_);
-    listener_->SetEventSink(nullptr);
-    listener_ = nullptr;
+    if (listener_) {
+      auth_->RemoveIdTokenListener(listener_.get());
+      listener_.reset();
+    }
     return nullptr;
   }
 
  private:
-  FlutterIdTokenListener* listener_;
+  std::unique_ptr<FlutterIdTokenListener> listener_;
   firebase::auth::Auth* auth_;
 };
 
@@ -389,6 +402,7 @@ void FirebaseAuthPlugin::RegisterIdTokenListener(
       binaryMessenger, name, &flutter::StandardMethodCodec::GetInstance());
 
   channel.SetStreamHandler(std::move(id_token_handler));
+  listener_channels_.insert(name);
 
   result(ErrorOr<std::string>(std::string(name)));
 }
@@ -436,30 +450,32 @@ class AuthStateStreamHandler
     auth_ = auth;
   }
 
+  ~AuthStateStreamHandler() override { OnCancelInternal(nullptr); }
+
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnListenInternal(
       const flutter::EncodableValue* arguments,
       std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events)
       override {
-    listener_ = new FlutterAuthStateListener();
+    listener_ = std::make_unique<FlutterAuthStateListener>();
     listener_->SetEventSink(std::move(events));
 
-    auth_->AddAuthStateListener(listener_);
+    auth_->AddAuthStateListener(listener_.get());
 
     return nullptr;
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
   OnCancelInternal(const flutter::EncodableValue* arguments) override {
-    auth_->RemoveAuthStateListener(listener_);
-
-    listener_->SetEventSink(nullptr);
-    listener_ = nullptr;
+    if (listener_) {
+      auth_->RemoveAuthStateListener(listener_.get());
+      listener_.reset();
+    }
     return nullptr;
   }
 
  private:
-  FlutterAuthStateListener* listener_;
+  std::unique_ptr<FlutterAuthStateListener> listener_;
   firebase::auth::Auth* auth_;
 };
 
@@ -478,6 +494,7 @@ void FirebaseAuthPlugin::RegisterAuthStateListener(
       binaryMessenger, name, &flutter::StandardMethodCodec::GetInstance());
 
   channel.SetStreamHandler(std::move(auth_state_handler));
+  listener_channels_.insert(name);
 
   result(ErrorOr<std::string>(std::string(name)));
 }

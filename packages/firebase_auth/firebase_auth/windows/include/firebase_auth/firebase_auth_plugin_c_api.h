@@ -22,6 +22,9 @@ extern "C" {
 FLUTTER_PLUGIN_EXPORT void FirebaseAuthPluginCApiRegisterWithRegistrar(
     FlutterDesktopPluginRegistrarRef registrar);
 
+// Stop native auth events while the app's Flutter engine is still available.
+FLUTTER_PLUGIN_EXPORT void FirebaseAuthPluginCApiShutdown();
+
 #if defined(__cplusplus)
 }  // extern "C"
 #endif

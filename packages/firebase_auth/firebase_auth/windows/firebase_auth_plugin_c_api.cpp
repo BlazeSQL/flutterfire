@@ -14,3 +14,7 @@ void FirebaseAuthPluginCApiRegisterWithRegistrar(
       flutter::PluginRegistrarManager::GetInstance()
           ->GetRegistrar<flutter::PluginRegistrarWindows>(registrar));
 }
+
+void FirebaseAuthPluginCApiShutdown() {
+  firebase_auth_windows::FirebaseAuthPlugin::Shutdown();
+}

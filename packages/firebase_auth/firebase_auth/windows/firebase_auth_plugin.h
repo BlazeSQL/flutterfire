@@ -11,6 +11,7 @@
 #include <flutter/plugin_registrar_windows.h>
 
 #include <memory>
+#include <set>
 
 #include "firebase/app.h"
 #include "firebase/auth.h"
@@ -27,6 +28,10 @@ class FirebaseAuthPlugin : public flutter::Plugin,
                            public FirebaseAuthUserHostApi {
  public:
   static void RegisterWithRegistrar(flutter::PluginRegistrarWindows* registrar);
+
+  // Call before destroying the engine; plugin destruction is already too late
+  // for a Firebase callback to send its final event safely.
+  static void Shutdown();
 
   FirebaseAuthPlugin();
 
@@ -182,6 +187,7 @@ class FirebaseAuthPlugin : public flutter::Plugin,
 
  private:
   static flutter::BinaryMessenger* binaryMessenger;
+  static std::set<std::string> listener_channels_;
 };
 
 }  // namespace firebase_auth_windows
